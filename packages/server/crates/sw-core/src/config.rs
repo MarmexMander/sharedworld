@@ -81,6 +81,16 @@ pub struct Config {
     /// `ALLOW_INSECURE_S3_ENDPOINT`: dev/test only; accept http:// and
     /// private-network S3 endpoints (local MinIO).
     pub allow_insecure_s3_endpoint: bool,
+    /// Box-only: exact S3 endpoint origins (`scheme://host[:port]`) that may
+    /// be linked. When non-empty, only these origins are accepted and the
+    /// https / public-host checks are skipped for them; everything else is
+    /// rejected. Prefer this over `allow_insecure_s3_endpoint` for private
+    /// MinIO. Empty keeps the stock SSRF guard.
+    pub s3_endpoint_allowlist: Vec<String>,
+    /// Box-only: never emit S3 presigned URLs; always relay blob
+    /// upload/download through the backend (`PlanSigner::Backend`). Needed
+    /// when the S3 endpoint is not reachable by players (private MinIO).
+    pub s3_force_relay: bool,
     /// Testkit routes enabled (requires the `testkit` feature too).
     pub test_routes: bool,
 }
@@ -129,6 +139,8 @@ impl Default for Config {
             fs_blob_root: None,
             s3_link_enabled: true,
             allow_insecure_s3_endpoint: false,
+            s3_endpoint_allowlist: Vec::new(),
+            s3_force_relay: false,
             test_routes: false,
         }
     }

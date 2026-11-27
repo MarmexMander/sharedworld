@@ -141,6 +141,13 @@ fn apply_env_overrides(config: &mut Config) {
     if let Some(v) = b("SW_ALLOW_INSECURE_S3_ENDPOINT") {
         config.allow_insecure_s3_endpoint = v;
     }
+    if let Some(v) = s("SW_S3_ENDPOINT_ALLOWLIST") {
+        config.s3_endpoint_allowlist =
+            v.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    }
+    if let Some(v) = b("SW_S3_FORCE_RELAY") {
+        config.s3_force_relay = v;
+    }
     if let Some(v) = b("SW_TEST_ROUTES") {
         config.test_routes = v;
     }

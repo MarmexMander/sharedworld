@@ -323,7 +323,11 @@ async fn resolve_plan_signer(
     ctx: &RequestContext,
     binding: &WorldStorageBinding,
 ) -> HttpResult<PlanSigner> {
-    if binding.provider == StorageProviderType::S3 && ctx.client_at_least(0, 4, 0) {
+    // s3_force_relay keeps every blob on the backend path (private MinIO).
+    if binding.provider == StorageProviderType::S3
+        && ctx.client_at_least(0, 4, 0)
+        && !svc.config.s3_force_relay
+    {
         if let Some(presign) = svc.storage_provider.presign(binding) {
             return Ok(PlanSigner::Presigned(presign.presign_context(binding).await?));
         }
@@ -1221,4 +1225,113 @@ async fn fail_if_drive_full(svc: &ServiceContext, binding: &WorldStorageBinding)
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod force_relay_tests {
+    use std::sync::Arc;
+
+    use sw_contracts::StorageProviderType;
+    use sw_db::repo::{StorageAccountRecord, UserRecord, WorldStorageBinding};
+    use sw_db::{migrate, time, Db, Repository};
+    use sw_testkit::fake_s3::FakeS3;
+
+    use super::resolve_plan_signer;
+    use crate::config::Config;
+    use crate::realtime::local::Realtime;
+    use crate::request::RequestContext;
+    use crate::service::signer::ServerSignedUrlSigner;
+    use crate::service::ServiceContext;
+    use crate::storage::s3::S3StorageProvider;
+    use crate::storage::StorageProvider;
+
+    async fn build_svc(force_relay: bool) -> (Arc<ServiceContext>, WorldStorageBinding) {
+        let fake = FakeS3::default();
+        let endpoint = fake.spawn().await;
+        let db = Db::open_memory().expect("db");
+        migrate::migrate(&db).expect("migrate");
+        let repo = Repository::new(db, None);
+        let now = time::now_iso();
+        repo.upsert_user(UserRecord {
+            player_uuid: "player-owner".into(),
+            player_name: "Owner".into(),
+            created_at: now.clone(),
+        })
+        .await
+        .unwrap();
+        let account_id = "s3-account-1".to_string();
+        repo.create_or_update_storage_account(StorageAccountRecord {
+            id: account_id.clone(),
+            provider: StorageProviderType::S3,
+            owner_player_uuid: "player-owner".into(),
+            external_account_id: "AKTEST".into(),
+            email: Some("bucket @ test".into()),
+            display_name: None,
+            access_token: Some("secret-key".into()),
+            refresh_token: None,
+            token_expires_at: None,
+            s3_endpoint: Some(endpoint),
+            s3_region: Some("auto".into()),
+            s3_bucket: Some("test-bucket".into()),
+            s3_key_prefix: Some("sharedworld/".into()),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let mut config = Config::dev();
+        config.s3_force_relay = force_relay;
+        let config = Arc::new(config);
+        let http = reqwest::Client::new();
+        let provider: Arc<dyn StorageProvider> =
+            Arc::new(S3StorageProvider::new(repo.clone(), http, config.signed_url_ttl_seconds));
+        let signer = Arc::new(ServerSignedUrlSigner::new(&config));
+        let (realtime, _wake) = Realtime::new_manual(repo.clone());
+        let svc = ServiceContext::new(repo, signer, provider, config, realtime);
+        let binding =
+            WorldStorageBinding { provider: StorageProviderType::S3, storage_account_id: Some(account_id) };
+        // Keep FakeS3 alive for the duration of the call by leaking; the
+        // endpoint only has to answer the account lookup, not transfers.
+        std::mem::forget(fake);
+        (svc, binding)
+    }
+
+    fn client_ctx() -> RequestContext {
+        RequestContext {
+            player_uuid: "player-owner".into(),
+            player_name: "Owner".into(),
+            client_version: Some("0.5.4".into()),
+            ..RequestContext::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_presigns_by_default_for_modern_clients() {
+        let (svc, binding) = build_svc(false).await;
+        let signer = resolve_plan_signer(&svc, &client_ctx(), &binding).await.unwrap();
+        match signer {
+            super::PlanSigner::Presigned(_) => {}
+            super::PlanSigner::Backend => panic!("expected Presigned without s3_force_relay"),
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_force_relay_skips_presign_for_modern_clients() {
+        let (svc, binding) = build_svc(true).await;
+        let signer = resolve_plan_signer(&svc, &client_ctx(), &binding).await.unwrap();
+        match signer {
+            super::PlanSigner::Backend => {}
+            super::PlanSigner::Presigned(_) => panic!("expected Backend with s3_force_relay"),
+        }
+        // Also exercise the signed URL shape so plans never leak the MinIO host.
+        let url = match resolve_plan_signer(&svc, &client_ctx(), &binding).await.unwrap() {
+            super::PlanSigner::Backend => {
+                svc.blob_signer.sign_upload("world-1", "packs/full/aa/aaaa.pack", None)
+            }
+            super::PlanSigner::Presigned(_) => unreachable!(),
+        };
+        assert!(url.url.contains("/worlds/world-1/storage/blob/"), "backend URL expected, got {}", url.url);
+        assert!(!url.url.contains("X-Amz-Signature"), "{}", url.url);
+    }
 }

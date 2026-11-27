@@ -100,9 +100,10 @@ pub struct S3LinkForm {
 }
 
 /// SSRF guard for the user-supplied endpoint: https only, origin only (no
-/// path/query/credentials), and no obviously-internal hosts; unless the dev
-/// flag allows local MinIO. Returns the normalized origin.
-pub fn validate_s3_endpoint(raw: &str, allow_insecure: bool) -> Result<String, String> {
+/// path/query/credentials), and no obviously-internal hosts; unless the
+/// origin is on `allowlist` (exact match) or the insecure flag allows local
+/// MinIO. Returns the normalized origin.
+pub fn validate_s3_endpoint(raw: &str, allow_insecure: bool, allowlist: &[String]) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(
@@ -110,12 +111,6 @@ pub fn validate_s3_endpoint(raw: &str, allow_insecure: bool) -> Result<String, S
         );
     }
     let url = url::Url::parse(trimmed).map_err(|_| "The endpoint is not a valid URL.".to_string())?;
-    match url.scheme() {
-        "https" => {}
-        "http" if allow_insecure => {}
-        "http" => return Err("The endpoint must use https.".into()),
-        _ => return Err("The endpoint must be an http(s) URL.".into()),
-    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("The endpoint must not contain credentials.".into());
     }
@@ -128,11 +123,28 @@ pub fn validate_s3_endpoint(raw: &str, allow_insecure: bool) -> Result<String, S
     let Some(host) = url.host() else {
         return Err("The endpoint is missing a host.".into());
     };
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let origin = format!("{}://{}{port}", url.scheme(), url.host_str().unwrap_or_default());
+
+    // Strict allowlist: exact normalized origin only. Skips the https and
+    // public-host checks for listed origins; rejects everything else.
+    if !allowlist.is_empty() {
+        if allowlist.iter().any(|e| e == &origin) {
+            return Ok(origin);
+        }
+        return Err("This S3 endpoint is not allowed on this SharedWorld server.".into());
+    }
+
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_insecure => {}
+        "http" => return Err("The endpoint must use https.".into()),
+        _ => return Err("The endpoint must be an http(s) URL.".into()),
+    }
     if !allow_insecure && is_internal_host(&host) {
         return Err("The endpoint must be a public address reachable from the internet.".into());
     }
-    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    Ok(format!("{}://{}{port}", url.scheme(), url.host_str().unwrap_or_default()))
+    Ok(origin)
 }
 
 fn is_internal_host(host: &url::Host<&str>) -> bool {
@@ -523,8 +535,12 @@ impl StorageLinkService {
         require_matching_state(&session, presented_state)?;
 
         let form_error = |message: String| HttpError::new(400, "s3_link_form_invalid", message);
-        let endpoint = validate_s3_endpoint(&form.endpoint, self.config.allow_insecure_s3_endpoint)
-            .map_err(form_error)?;
+        let endpoint = validate_s3_endpoint(
+            &form.endpoint,
+            self.config.allow_insecure_s3_endpoint,
+            &self.config.s3_endpoint_allowlist,
+        )
+        .map_err(form_error)?;
         let bucket = form.bucket.trim().to_string();
         if bucket.is_empty()
             || bucket.len() > 255
@@ -787,29 +803,53 @@ mod tests {
 
     #[test]
     fn s3_endpoint_validation() {
+        let none: &[String] = &[];
         assert_eq!(
-            validate_s3_endpoint("https://abc.r2.cloudflarestorage.com/", false).unwrap(),
+            validate_s3_endpoint("https://abc.r2.cloudflarestorage.com/", false, none).unwrap(),
             "https://abc.r2.cloudflarestorage.com"
         );
         assert_eq!(
-            validate_s3_endpoint(" https://s3.us-west-004.backblazeb2.com ", false).unwrap(),
+            validate_s3_endpoint(" https://s3.us-west-004.backblazeb2.com ", false, none).unwrap(),
             "https://s3.us-west-004.backblazeb2.com"
         );
-        assert_eq!(validate_s3_endpoint("http://127.0.0.1:9000", true).unwrap(), "http://127.0.0.1:9000");
-        assert!(validate_s3_endpoint("", false).is_err());
-        assert!(validate_s3_endpoint("not a url", false).is_err());
-        assert!(validate_s3_endpoint("http://minio.example.com", false).is_err());
-        assert!(validate_s3_endpoint("https://user:pw@host.example.com", false).is_err());
-        assert!(validate_s3_endpoint("https://host.example.com/bucket", false).is_err());
-        assert!(validate_s3_endpoint("https://host.example.com?x=1", false).is_err());
-        assert!(validate_s3_endpoint("https://localhost", false).is_err());
-        assert!(validate_s3_endpoint("https://127.0.0.1:9000", false).is_err());
-        assert!(validate_s3_endpoint("https://10.0.0.5", false).is_err());
-        assert!(validate_s3_endpoint("https://192.168.1.10", false).is_err());
-        assert!(validate_s3_endpoint("https://100.90.1.2", false).is_err());
-        assert!(validate_s3_endpoint("https://[::1]", false).is_err());
-        assert!(validate_s3_endpoint("https://minio.tail1234.ts.net.internal", false).is_err());
-        assert!(validate_s3_endpoint("ftp://host.example.com", false).is_err());
+        assert_eq!(
+            validate_s3_endpoint("http://127.0.0.1:9000", true, none).unwrap(),
+            "http://127.0.0.1:9000"
+        );
+        assert!(validate_s3_endpoint("", false, none).is_err());
+        assert!(validate_s3_endpoint("not a url", false, none).is_err());
+        assert!(validate_s3_endpoint("http://minio.example.com", false, none).is_err());
+        assert!(validate_s3_endpoint("https://user:pw@host.example.com", false, none).is_err());
+        assert!(validate_s3_endpoint("https://host.example.com/bucket", false, none).is_err());
+        assert!(validate_s3_endpoint("https://host.example.com?x=1", false, none).is_err());
+        assert!(validate_s3_endpoint("https://localhost", false, none).is_err());
+        assert!(validate_s3_endpoint("https://127.0.0.1:9000", false, none).is_err());
+        assert!(validate_s3_endpoint("https://10.0.0.5", false, none).is_err());
+        assert!(validate_s3_endpoint("https://192.168.1.10", false, none).is_err());
+        assert!(validate_s3_endpoint("https://100.90.1.2", false, none).is_err());
+        assert!(validate_s3_endpoint("https://[::1]", false, none).is_err());
+        assert!(validate_s3_endpoint("https://minio.tail1234.ts.net.internal", false, none).is_err());
+        assert!(validate_s3_endpoint("ftp://host.example.com", false, none).is_err());
+    }
+
+    #[test]
+    fn s3_endpoint_allowlist_accepts_exact_private_origin() {
+        let allow = vec!["http://minio.data.internal:9000".to_string()];
+        assert_eq!(
+            validate_s3_endpoint("http://minio.data.internal:9000", false, &allow).unwrap(),
+            "http://minio.data.internal:9000"
+        );
+        assert_eq!(
+            validate_s3_endpoint("http://minio.data.internal:9000/", false, &allow).unwrap(),
+            "http://minio.data.internal:9000"
+        );
+        // Non-allowlisted private, loopback, WireGuard IP, and public HTTPS are all rejected.
+        assert!(validate_s3_endpoint("http://127.0.0.1:9000", false, &allow).is_err());
+        assert!(validate_s3_endpoint("http://10.100.0.1:9000", false, &allow).is_err());
+        assert!(validate_s3_endpoint("https://s3.amazonaws.com", false, &allow).is_err());
+        // Credential / path / query checks still apply before the allowlist match.
+        assert!(validate_s3_endpoint("http://user:pw@minio.data.internal:9000", false, &allow).is_err());
+        assert!(validate_s3_endpoint("http://minio.data.internal:9000/bucket", false, &allow).is_err());
     }
 
     #[test]
